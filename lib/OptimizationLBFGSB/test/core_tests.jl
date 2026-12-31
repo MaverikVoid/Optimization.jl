@@ -1,6 +1,7 @@
 using OptimizationBase
 using OptimizationBase: ReturnCode
-using SciMLBase: OptimizationFunction, OptimizationProblem
+using SciMLBase: OptimizationFunction, OptimizationProblem, NoAD
+using SparseArrays: sparse, nnz, nonzeros, dropzeros!
 using ForwardDiff, Zygote
 using OptimizationLBFGSB
 using MLUtils
@@ -96,6 +97,54 @@ import SciMLBase
         @test res_safe.u[1] > -0.5
     end
 
+    @testset "augmented Lagrangian gradient with accumulating cons_j" begin
+        objective(x, p) = sum(abs2, x .- [2.0, 0.0, 1.0])
+        grad(G, x, p) = (G .= 2 .* (x .- [2.0, 0.0, 1.0]))
+        cons(c, x, p) = (c[1] = x[1] + x[2]; c[2] = x[3]; nothing)
+        # `+=` is only correct if the Jacobian buffer is zeroed before each call
+        function cons_j(J, x, p)
+            J[1, 1] += 1.0
+            J[1, 2] += 1.0
+            J[2, 3] += 1.0
+            return nothing
+        end
+        for proto in (nothing, sparse([1, 1, 2], [1, 2, 3], ones(3), 2, 3))
+            optf = OptimizationFunction(
+                objective, NoAD(); grad, cons, cons_j, cons_jac_prototype = proto
+            )
+            prob = OptimizationProblem(
+                optf, zeros(3); lcons = [1.0, -Inf], ucons = [1.0, 2.0]
+            )
+            sol = solve(prob, OptimizationLBFGSB.LBFGSB(), maxiters = 1000)
+            @test sol.u ≈ [1.5, -0.5, 1.0] atol = 1.0e-4
+        end
+    end
+
+    @testset "cons_j pruning zeros from a sparse Jacobian" begin
+        objective(x, p) = sum(abs2, x .- [2.0, 0.0, 1.0])
+        grad(G, x, p) = (G .= 2 .* (x .- [2.0, 0.0, 1.0]))
+        cons(c, x, p) = (c[1] = x[1] + x[2]; c[2] = x[3]^2; nothing)
+        incoming_nnz = Int[]
+        function cons_j(J, x, p)
+            push!(incoming_nnz, nnz(J))
+            nonzeros(J) .= (1.0, 1.0, 2x[3])
+            dropzeros!(J)
+            return nothing
+        end
+        proto = sparse([1, 1, 2], [1, 2, 3], ones(3), 2, 3)
+        original = copy(proto)
+        optf = OptimizationFunction(
+            objective, NoAD(); grad, cons, cons_j, cons_jac_prototype = proto
+        )
+        prob = OptimizationProblem(optf, zeros(3); lcons = [1.0, -Inf], ucons = [1.0, 4.0])
+        sol = solve(prob, OptimizationLBFGSB.LBFGSB(), maxiters = 1000)
+        @test sol.u ≈ [1.5, -0.5, 1.0] atol = 1.0e-4
+        @test length(incoming_nnz) > 1
+        @test all(==(3), incoming_nnz)
+        @test proto == original
+        @test nnz(proto) == 3
+    end
+
     # Regression: unconstrained LBFGSB path must not box `x` / dual-branch
     # `iter_count`/`_loss` into Core.Box (dynamic dispatch on every eval).
     @testset "no Core.Box in unconstrained LBFGSB __solve" begin
@@ -105,6 +154,21 @@ import SciMLBase
         src = only(code_typed(SciMLBase.__solve, (typeof(cache_box),)))[1]
         nboxes = count(t -> t === Core.Box, something(src.ssavaluetypes, []))
         @test nboxes == 0
+    end
+
+    # under MaxSense LBFGSB minimizes -f (apply_sense); the callback must still see f (#858)
+    @testset "Callback objective is in the user's sign ($sense)" for sense in (
+            OptimizationBase.MinSense, OptimizationBase.MaxSense,
+        )
+        rosen(x, p) = (1.0 - x[1])^2 + 100.0 * (x[2] - x[1]^2)^2
+        f = sense === OptimizationBase.MaxSense ? (x, p) -> -rosen(x, p) : rosen    # bounded in the solved direction
+        seen = []
+        callback = (state, l) -> (push!(seen, (copy(state.u), state.objective, l)); false)
+        prob = OptimizationProblem(OptimizationFunction(f, OptimizationBase.AutoForwardDiff()), [-0.1, 0.1]; sense)
+        sol = solve(prob, OptimizationLBFGSB.LBFGSB(); callback, maxiters = 50)
+        @test !isempty(seen)
+        @test all(o ≈ f(u, nothing) && l == o for (u, o, l) in seen)
+        @test sol.objective ≈ f(sol.u, nothing)
     end
 end
 
